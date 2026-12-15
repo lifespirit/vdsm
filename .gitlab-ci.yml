@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: oVirt Developers
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# Run syntax and focused unit checks first; enable privileged Ceph tests
+# only on isolated runners with a disposable test cluster.
+stages:
+  - syntax
+  - lint
+  - unit
+  - integration
+
+default:
+  image: quay.io/ovirt/vdsm-test:centos-10
+  interruptible: true
+
+variables:
+  PYTHONPATH: "$CI_PROJECT_DIR/lib"
+  OVIRT_CI: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+
+rbd:syntax:
+  stage: syntax
+  script:
+    - python3 -m compileall -q lib/vdsm/storage lib/vdsm/supervdsm_api
+    - python3 -m compileall -q tests/storage
+    - python3 -m py_compile lib/vdsm/storage/rbd-recover
+    - git diff --check
+
+rbd:flake8:
+  stage: lint
+  script:
+    - python3 -m flake8 lib/vdsm/storage/rbdSD.py lib/vdsm/storage/rbdVolume.py lib/vdsm/storage/rbd_utils.py lib/vdsm/supervdsm_api/rbd.py lib/vdsm/storage/monitor.py tests/storage/rbd*_test.py
+
+rbd:unit:
+  stage: unit
+  script:
+    - python3 -m pytest -q -m "not integration and not slow and not stress" --junitxml=rbd-unit.xml tests/storage/rbd*_test.py
+  artifacts:
+    when: always
+    reports:
+      junit: rbd-unit.xml
+    paths:
+      - rbd-unit.xml
+    expire_in: 14 days
+
+# Enable only after deploying a dedicated isolated Ceph/LVM/SANLock
+# test environment and reviewing its destructive test permissions.
+# Do not run these operations against production storage.
+rbd:integration:
+  stage: integration
+  tags:
+    - ceph-rbd-test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "web" && $RBD_INTEGRATION == "1"'
+      when: manual
+    - when: never
+  script:
+    - echo "Integration runner selected; implement isolated two-host Ceph scenarios before enabling this job."
+    - exit 1
