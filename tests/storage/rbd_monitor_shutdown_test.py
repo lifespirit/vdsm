@@ -48,6 +48,10 @@ class FakeMonitor:
 def env(monkeypatch):
     monkeypatch.setattr(monitor.check, "CheckService", FakeCheckService)
     monkeypatch.setattr(monitor, "MonitorThread", FakeMonitor)
+    monkeypatch.setattr(monitor.rbd_utils, "begin_domain_shutdown",
+                        lambda sd_uuid: None)
+    monkeypatch.setattr(monitor.rbd_utils, "finish_domain_shutdown",
+                        lambda sd_uuid: None)
     monkeypatch.setattr(FakeMonitor, "on_join", None)
     monkeypatch.setattr(FakeMonitor, "strict", True)
     monkeypatch.setattr(FakeMonitor, "release_error", None)

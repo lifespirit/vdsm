@@ -54,6 +54,22 @@ class RBDCommandError(RuntimeError):
     pass
 
 
+def shutdown_status(sd_uuid):
+    return supervdsm.getProxy().rbd_shutdown_status(sd_uuid)
+
+
+def assert_domain_ready(sd_uuid):
+    return supervdsm.getProxy().rbd_assert_domain_ready(sd_uuid)
+
+
+def begin_domain_shutdown(sd_uuid):
+    return supervdsm.getProxy().rbd_begin_domain_shutdown(sd_uuid)
+
+
+def finish_domain_shutdown(sd_uuid):
+    return supervdsm.getProxy().rbd_finish_domain_shutdown(sd_uuid)
+
+
 def configured_pools():
     _restore_connections()
     pools = set(_default_pool_connections)
