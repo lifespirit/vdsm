@@ -509,8 +509,13 @@ def map_lock_image(pool, image, ceph_user=None, sd_uuid=None):
         pool, image, user, conn.get("keyring", ""), conn.get("monitors", ""))
 
 
-def unmap_lock_image(path):
-    return supervdsm.getProxy().rbd_unmap_lock_image(path)
+def unmap_lock_image(path, pool, image, ceph_user=None, sd_uuid=None):
+    """Unmap only a verified mapping; caller must first release SANLock."""
+    conn = connection_for_pool(pool, ceph_user, sd_uuid=sd_uuid)
+    user = ceph_user or conn.get("cephUser")
+    return supervdsm.getProxy().rbd_unmap_lock_image(
+        path, pool, image, user, conn.get("keyring", ""),
+        conn.get("monitors", ""))
 
 
 def create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
