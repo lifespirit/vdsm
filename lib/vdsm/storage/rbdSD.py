@@ -283,6 +283,10 @@ class RBDStorageDomainManifest(sd.StorageDomainManifest):
 class RBDStorageDomain(sd.StorageDomain):
     """StorageDomain implementation for native RBD images."""
 
+    # Do not silently hide lease-release/teardown failures when a monitor
+    # stops. Reacquiring a host ID during cleanup can corrupt shared state.
+    requires_strict_monitor_shutdown = True
+
     manifestClass = RBDStorageDomainManifest
     supported_block_size = (sc.BLOCK_SIZE_512,)
     supported_versions = tuple(

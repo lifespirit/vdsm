@@ -126,6 +126,10 @@ class DomainMonitor(object):
         self._lock = threading.Lock()
         self._shutting_down = False
         self._monitors = {}
+        # A stopped monitor must not race with another startMonitoring().
+        # Strict RBD stop failures remain quarantined until process restart.
+        self._stopping = set()
+        self._failed_stops = set()
         self._interval = interval
         # NOTE: This must be used in asynchronous mode to prevent blocking of
         # the checker event loop thread.
@@ -153,6 +157,10 @@ class DomainMonitor(object):
         with self._lock:
             if self._shutting_down:
                 raise se.ShuttingDownError()
+            if sdUUID in self._stopping or sdUUID in self._failed_stops:
+                raise RuntimeError(
+                    "Storage domain %s is stopping or requires recovery"
+                    % sdUUID)
 
             monitor = self._monitors.get(sdUUID)
 
@@ -195,13 +203,45 @@ class DomainMonitor(object):
                 raise se.ShuttingDownError()
 
             sdUUIDs = frozenset(sdUUIDs)
+            if sdUUIDs & self._stopping:
+                raise RuntimeError(
+                    "A storage domain monitor stop is already in progress")
+            if sdUUIDs & self._failed_stops:
+                raise RuntimeError(
+                    "Storage domain monitor requires manual recovery")
             monitors = [
                 monitor
                 for monitor in self._monitors.values()
                 if monitor.sdUUID in sdUUIDs
             ]
+            self._stopping.update(m.sdUUID for m in monitors)
 
-        self._stopMonitors(monitors)
+        try:
+            try:
+                self._stopMonitors(monitors)
+            except Exception:
+                # A failed join/stop must not permit reacquisition of an RBD
+                # host ID before the previous monitor is known to have exited.
+                with self._lock:
+                    self._failed_stops.update(
+                        m.sdUUID for m in monitors
+                        if getattr(m, "strict_stop", False))
+                raise
+            errors = [
+                m for m in monitors
+                if getattr(m, "strict_stop", False) and
+                getattr(m, "stop_error", None) is not None
+            ]
+            if errors:
+                with self._lock:
+                    self._failed_stops.update(m.sdUUID for m in errors)
+                raise RuntimeError(
+                    "RBD domain monitor failed to release host resources: %s"
+                    % ", ".join(m.sdUUID for m in errors))
+        finally:
+            with self._lock:
+                self._stopping.difference_update(
+                    m.sdUUID for m in monitors)
 
     def isMonitoring(self, sdUUID):
         return sdUUID in self._monitors
@@ -303,6 +343,8 @@ class MonitorThread(object):
             "irs", "repo_stats_cache_refresh_timeout"
         )
         self.wasShutdown = False
+        self.strict_stop = False
+        self.stop_error = None
         # Used for synchronizing during the tests
         self.cycleCallback = _NULL_CALLBACK
 
@@ -598,7 +640,8 @@ class MonitorThread(object):
         """
         try:
             self.domain.releaseHostId(self.hostId, unused=True)
-        except:
+        except Exception as e:
+            self.stop_error = e
             log.exception(
                 "Error releasing host id %s for domain %s",
                 self.hostId,
@@ -612,6 +655,8 @@ class MonitorThread(object):
         log.debug("Producing domain %s", self.sdUUID)
         domain = sdCache.produce(self.sdUUID)
         domain.setup()
+        self.strict_stop = bool(
+            getattr(domain, "requires_strict_monitor_shutdown", False))
         self.domain = domain
 
     def _shouldTeardownDomain(self):
@@ -625,6 +670,7 @@ class MonitorThread(object):
         try:
             self.domain.teardown()
         except Exception as e:
+            self.stop_error = e
             log.exception("Error tearing down domain %s: %s", self.sdUUID, e)
 
 
