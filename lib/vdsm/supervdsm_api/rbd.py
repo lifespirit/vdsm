@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tempfile
+import threading
 import uuid
 from xml.sax.saxutils import escape
 
@@ -24,6 +25,7 @@ REGISTRY_FIELDS = {"id", "pool", "monitors", "cephUser", "sdUUID",
                    "secretUUID", "keyring"}
 log = logging.getLogger("supervdsm.rbd")
 RBD_SYSFS_DIR = "/sys/bus/rbd/devices"
+_rbd_mapping_lock = threading.RLock()
 # Lock metadata is shared across all hosts. Exclusive-lock is not safe here.
 EXCLUSIVE_LOCK_FEATURE = 1 << 2
 
@@ -199,57 +201,115 @@ def _sysfs_value(device_id, attribute):
         return stream.read().strip()
 
 
-def _verify_mapped_lock(pool, image, path, expected_fsid, cmd):
+def _mapped_lock_devices(pool, image, expected_fsid, cmd):
+    """Return krbd devices for one cluster/pool/image, never udev links.
+
+    'rbd device list' is local to the host and may report devices mapped
+    from different Ceph clusters with identical pool and image names.
+    Use sysfs to distinguish them and to validate the actual block device.
+    """
     mappings = _rbd_json(cmd + ["device", "list", "--format", "json"])
     if not isinstance(mappings, list):
         raise RuntimeError("Invalid krbd mapping listing")
-    matches = [
-        m for m in mappings
-        if m.get("pool") == pool and m.get("name") == image
-    ]
-    if len(matches) != 1:
-        raise RuntimeError("Expected exactly one krbd lock mapping")
-    mapping = matches[0]
-    mapped_path = mapping.get("device")
-    if not mapped_path or not os.path.exists(mapped_path):
-        raise RuntimeError("Krbd mapping is not available")
-    a = os.stat(path)
-    b = os.stat(mapped_path)
-    if (not stat.S_ISBLK(a.st_mode) or not stat.S_ISBLK(b.st_mode) or
-            a.st_rdev != b.st_rdev):
-        raise RuntimeError("RBD lock mapping has unexpected block device")
-    device_id = mapping.get("id")
-    if _sysfs_value(device_id, "pool") != pool:
-        raise RuntimeError("Krbd pool mismatch")
-    if _sysfs_value(device_id, "name") != image:
-        raise RuntimeError("Krbd image name mismatch")
-    actual_fsid = _sysfs_value(device_id, "cluster_fsid")
-    if str(uuid.UUID(actual_fsid)) != expected_fsid:
-        raise RuntimeError("Krbd cluster FSID mismatch")
+    devices = []
+    for mapping in mappings:
+        if not isinstance(mapping, dict):
+            raise RuntimeError("Invalid krbd mapping entry")
+        if mapping.get("pool") != pool or mapping.get("name") != image:
+            continue
+        if mapping.get("namespace") not in (None, ""):
+            continue
+        if mapping.get("snap") not in (None, "", "-"):
+            continue
+
+        device = mapping.get("device")
+        if not isinstance(device, str) or not re.fullmatch(
+                r"/dev/rbd[0-9]+", device):
+            raise RuntimeError("Unexpected krbd device path")
+        device_id = mapping.get("id")
+        actual_pool = _sysfs_value(device_id, "pool")
+        actual_image = _sysfs_value(device_id, "name")
+        if actual_pool != pool or actual_image != image:
+            raise RuntimeError("Krbd mapping and sysfs identity differ")
+        actual_fsid = str(uuid.UUID(_sysfs_value(
+            device_id, "cluster_fsid")))
+        info = os.stat(device)
+        if not stat.S_ISBLK(info.st_mode):
+            raise RuntimeError("Krbd mapping is not a block device")
+        major = int(_sysfs_value(device_id, "major"))
+        minor = int(_sysfs_value(device_id, "minor"))
+        if (os.major(info.st_rdev), os.minor(info.st_rdev)) != (
+                major, minor):
+            raise RuntimeError("Krbd device number does not match sysfs")
+        if actual_fsid == expected_fsid:
+            devices.append(device)
+    return devices
+
+
+def _find_mapped_lock(pool, image, expected_fsid, cmd):
+    devices = _mapped_lock_devices(pool, image, expected_fsid, cmd)
+    if len(devices) > 1:
+        raise RuntimeError(
+            "Multiple krbd mappings for the same cluster/pool/image")
+    return devices[0] if devices else None
+
+
+def _verify_mapped_lock(pool, image, path, expected_fsid, cmd):
+    """Ensure the requested block device is the verified Ceph mapping."""
+    verified = _find_mapped_lock(pool, image, expected_fsid, cmd)
+    if verified is None:
+        raise RuntimeError("No matching krbd mapping for Ceph cluster")
+    if not isinstance(path, str) or not path.startswith("/dev/"):
+        raise RuntimeError("Invalid krbd device path")
+    requested = os.stat(path)
+    actual = os.stat(verified)
+    if (not stat.S_ISBLK(requested.st_mode) or
+            not stat.S_ISBLK(actual.st_mode) or
+            requested.st_rdev != actual.st_rdev):
+        raise RuntimeError("Krbd device path does not match mapping")
+    return verified
 
 
 @expose
 def rbd_map_lock_image(pool, image, ceph_user=None, keyring=None,
                        monitors=None):
-    """Verify Ceph identity, then map only the correct shared lock image."""
+    """Map the lock image to a verified /dev/rbdN without relying on udev."""
     spec = "%s/%s" % (pool, image)
-    path = _rbd_path(pool, image)
     cmd = _rbd_cmd(ceph_user, keyring, monitors)
-    _verify_lock_features(cmd, spec)
-    fsid = _ceph_fsid(ceph_user, keyring, monitors)
+    with _rbd_mapping_lock:
+        _verify_lock_features(cmd, spec)
+        fsid = _ceph_fsid(ceph_user, keyring, monitors)
+        existing = _find_mapped_lock(pool, image, fsid, cmd)
+        if existing is not None:
+            return existing
 
-    if not os.path.exists(path):
-        _run(cmd + ["device", "map", spec])
-    # Never trust a pre-existing /dev/rbd/pool/image symlink: two unrelated
-    # Ceph clusters may use identical pool/image names.
-    _verify_mapped_lock(pool, image, path, fsid, cmd)
-    return path
+        # Ceph prints the actual kernel device (e.g. /dev/rbd3). The
+        # /dev/rbd/pool/image symlink may not exist yet, or at all.
+        output = subprocess.check_output(cmd + ["device", "map", spec])
+        mapped = output.decode("utf-8").strip()
+        if not re.fullmatch(r"/dev/rbd[0-9]+", mapped):
+            raise RuntimeError("Invalid device returned by rbd device map")
+        # A concurrent mapper or a broken udev rule must never cause us
+        # to pick a different device from the one we just mapped.
+        return _verify_mapped_lock(pool, image, mapped, fsid, cmd)
 
 
 @expose
-def rbd_unmap_lock_image(path):
-    if os.path.exists(path):
-        _run(["rbd", "device", "unmap", path])
+def rbd_unmap_lock_image(path, pool, image, ceph_user=None, keyring=None,
+                         monitors=None):
+    """Unmap only the verified device belonging to this Ceph cluster."""
+    if not isinstance(path, str) or not re.fullmatch(
+            r"/dev/rbd[0-9]+", path):
+        raise ValueError("Invalid RBD device path for unmap")
+    with _rbd_mapping_lock:
+        if not os.path.exists(path):
+            return
+        cmd = _rbd_cmd(ceph_user, keyring, monitors)
+        fsid = _ceph_fsid(ceph_user, keyring, monitors)
+        verified = _verify_mapped_lock(pool, image, path, fsid, cmd)
+        # Kernel rejects unmap with EBUSY while LVM or SANLock still
+        # have the block device open. Never use --force here.
+        _run(cmd + ["device", "unmap", verified])
 
 
 @expose
@@ -276,7 +336,6 @@ def rbd_create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
     lock_image = _lock_image_name(sd_uuid)
     vg_name = _vg_name(sd_uuid)
     spec = "%s/%s" % (pool, lock_image)
-    path = _rbd_path(pool, lock_image)
     rbd_cmd = _rbd_cmd(ceph_user, keyring, monitors)
 
     # The lock image is expected to be shared across SANLock hosts.
