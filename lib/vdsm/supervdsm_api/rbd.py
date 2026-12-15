@@ -294,21 +294,78 @@ def rbd_map_lock_image(pool, image, ceph_user=None, keyring=None,
         return _verify_mapped_lock(pool, image, mapped, fsid, cmd)
 
 
+def _assert_local_sanlock_released(sd_uuid):
+    """Refuse storage teardown if sanlock still owns a local lockspace.
+
+    SANLock lockspaces remain listed during add/remove transitions. Unlike
+    hasHostId(), errors must not be interpreted as a released host ID.
+    This checks the whole local sanlock daemon, not only the VDSM process.
+    """
+    if not isinstance(sd_uuid, str) or not sd_uuid:
+        raise ValueError("Storage domain UUID is required")
+    try:
+        import sanlock
+        lockspaces = sanlock.get_lockspaces()
+    except Exception as e:
+        raise RuntimeError(
+            "Cannot verify local SANLock state for %s" % sd_uuid) from e
+    if not isinstance(lockspaces, list):
+        raise RuntimeError("SANLock returned an invalid lockspace list")
+    for item in lockspaces:
+        if not isinstance(item, dict):
+            raise RuntimeError("SANLock returned an invalid lockspace record")
+        name = item.get("lockspace")
+        if isinstance(name, bytes):
+            name = name.decode("utf-8")
+        elif not isinstance(name, str):
+            raise RuntimeError("SANLock returned an invalid lockspace name")
+        if name == sd_uuid:
+            raise RuntimeError(
+                "Local SANLock lockspace %s is still active "
+                "or transitioning" % sd_uuid)
+
+
+def _assert_vg_inactive(vg_name):
+    """Require every metadata LV to be inactive before krbd unmap."""
+    result = subprocess.check_output([
+        "lvs", "--reportformat", "json", "-o", "lv_active", vg_name])
+    report = json.loads(result.decode("utf-8"))
+    entries = report.get("report", [])
+    if not isinstance(entries, list) or len(entries) != 1:
+        raise RuntimeError("Cannot verify LVM activation state")
+    volumes = entries[0].get("lv", [])
+    if not isinstance(volumes, list) or not volumes:
+        raise RuntimeError("Cannot verify LVM volumes for %s" % vg_name)
+    if any(v.get("lv_active") != "inactive" for v in volumes):
+        raise RuntimeError(
+            "LVM volumes in %s are active or have unknown state" % vg_name)
+
+
 @expose
 def rbd_unmap_lock_image(path, pool, image, ceph_user=None, keyring=None,
-                         monitors=None):
-    """Unmap only the verified device belonging to this Ceph cluster."""
+                         monitors=None, sd_uuid=None):
+    """Unmap only after the caller has stopped all domain operations.
+
+    This explicit operation is not called by ordinary domain teardown.
+    Guard SANLock and LVM even if a caller attempts manual cleanup.
+    """
+    if not isinstance(sd_uuid, str) or not sd_uuid:
+        raise ValueError("Storage domain UUID is required for unmap")
+    if image != _lock_image_name(sd_uuid):
+        raise ValueError("Not a storage domain lock image")
     if not isinstance(path, str) or not re.fullmatch(
             r"/dev/rbd[0-9]+", path):
         raise ValueError("Invalid RBD device path for unmap")
     with _rbd_mapping_lock:
+        _assert_local_sanlock_released(sd_uuid)
         if not os.path.exists(path):
             return
+        _assert_vg_inactive(_vg_name(sd_uuid))
         cmd = _rbd_cmd(ceph_user, keyring, monitors)
         fsid = _ceph_fsid(ceph_user, keyring, monitors)
         verified = _verify_mapped_lock(pool, image, path, fsid, cmd)
-        # Kernel rejects unmap with EBUSY while LVM or SANLock still
-        # have the block device open. Never use --force here.
+        # Never use --force. This is intentionally not an automatic release:
+        # coordinate monitor shutdown and prevent host-ID reacquisition first.
         _run(cmd + ["device", "unmap", verified])
 
 
@@ -318,8 +375,14 @@ def rbd_activate_vg(vg_name):
 
 
 @expose
-def rbd_deactivate_vg(vg_name):
-    _run(["vgchange", "-an", vg_name])
+def rbd_deactivate_vg(vg_name, sd_uuid=None):
+    if not isinstance(sd_uuid, str) or not sd_uuid:
+        raise ValueError("Storage domain UUID is required")
+    if vg_name != _vg_name(sd_uuid):
+        raise ValueError("VG name does not match RBD storage domain")
+    with _rbd_mapping_lock:
+        _assert_local_sanlock_released(sd_uuid)
+        _run(["vgchange", "-an", vg_name])
 
 
 @expose

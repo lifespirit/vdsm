@@ -152,7 +152,7 @@ class RBDStorageDomainManifest(sd.StorageDomainManifest):
         # The SANLock lockspace may still be active after local LVM
         # deactivation. Do not unmap a shared lock device until a separate
         # operation has verified that all local leases are released.
-        rbd_utils.deactivate_vg(self.vg_name)
+        rbd_utils.deactivate_vg(self.vg_name, self.sdUUID)
 
     def rbd_monitors(self):
         return rbd_utils.monitors_from_string(self._monitors)

@@ -515,7 +515,7 @@ def unmap_lock_image(path, pool, image, ceph_user=None, sd_uuid=None):
     user = ceph_user or conn.get("cephUser")
     return supervdsm.getProxy().rbd_unmap_lock_image(
         path, pool, image, user, conn.get("keyring", ""),
-        conn.get("monitors", ""))
+        conn.get("monitors", ""), sd_uuid)
 
 
 def create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
@@ -549,8 +549,10 @@ def activate_vg(name):
     return supervdsm.getProxy().rbd_activate_vg(name)
 
 
-def deactivate_vg(name):
-    return supervdsm.getProxy().rbd_deactivate_vg(name)
+def deactivate_vg(name, sd_uuid=None):
+    if not sd_uuid:
+        raise ValueError("RBD domain UUID required for VG deactivation")
+    return supervdsm.getProxy().rbd_deactivate_vg(name, sd_uuid)
 
 
 def lv_path(vg, lv):
