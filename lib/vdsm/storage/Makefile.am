@@ -98,7 +98,8 @@ dist_vdsmstorage_PYTHON = \
 dist_vdsmexec_SCRIPTS = \
 	curl-img-wrap \
 	fc-scan \
-	managedvolume-helper
+	managedvolume-helper \
+	rbd-recover \
 	$(NULL)
 
 nodist_vdsmstorage_DATA = \
