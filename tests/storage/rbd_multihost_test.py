@@ -123,7 +123,12 @@ def test_reuses_preexisting_verified_mapping(monkeypatch):
 
 
 def test_unmap_rejects_unverified_device(monkeypatch):
+    domain = "domain-123"
+    image = "ovirt-sd-%s-lock" % domain
     monkeypatch.setattr(rbd.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(rbd, "_assert_local_sanlock_released",
+                        lambda sd_uuid: None)
+    monkeypatch.setattr(rbd, "_assert_vg_inactive", lambda vg: None)
     monkeypatch.setattr(rbd, "_ceph_fsid", lambda *args: FSID)
     monkeypatch.setattr(
         rbd, "_verify_mapped_lock",
@@ -131,17 +136,23 @@ def test_unmap_rejects_unverified_device(monkeypatch):
     monkeypatch.setattr(rbd, "_run",
                         lambda cmd: pytest.fail("unexpected unmap"))
     with pytest.raises(RuntimeError, match="wrong device"):
-        rbd.rbd_unmap_lock_image("/dev/rbd7", "pool", "lock")
+        rbd.rbd_unmap_lock_image(
+            "/dev/rbd7", "pool", image, sd_uuid=domain)
 
 
 def test_unmap_without_force(monkeypatch):
+    domain = "domain-123"
+    image = "ovirt-sd-%s-lock" % domain
     calls = []
     monkeypatch.setattr(rbd.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(rbd, "_assert_local_sanlock_released",
+                        lambda sd_uuid: None)
+    monkeypatch.setattr(rbd, "_assert_vg_inactive", lambda vg: None)
     monkeypatch.setattr(rbd, "_ceph_fsid", lambda *args: FSID)
     monkeypatch.setattr(
         rbd, "_verify_mapped_lock", lambda *args: "/dev/rbd7")
     monkeypatch.setattr(rbd, "_run", lambda cmd: calls.append(cmd))
-    rbd.rbd_unmap_lock_image("/dev/rbd7", "pool", "lock")
+    rbd.rbd_unmap_lock_image("/dev/rbd7", "pool", image, sd_uuid=domain)
     assert calls == [["rbd", "device", "unmap", "/dev/rbd7"]]
 
 
