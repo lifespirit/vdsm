@@ -13,6 +13,7 @@ from vdsm.storage import check
 from vdsm.storage import clusterlock
 from vdsm.storage import exception as se
 from vdsm.storage import misc
+from vdsm.storage import rbd_utils
 from vdsm.storage.sdc import sdCache
 
 log = logging.getLogger('storage.monitor')
@@ -217,6 +218,12 @@ class DomainMonitor(object):
             self._stopping.update(m.sdUUID for m in monitors)
 
         try:
+            # Write a persistent quarantine marker before asking the RBD
+            # monitor to release its host id. If VDSM crashes, the marker
+            # prevents remapping or reactivating the domain after restart.
+            for monitor in monitors:
+                if getattr(monitor, "strict_stop", False):
+                    rbd_utils.begin_domain_shutdown(monitor.sdUUID)
             try:
                 self._stopMonitors(monitors)
             except Exception:
@@ -238,6 +245,18 @@ class DomainMonitor(object):
                 raise RuntimeError(
                     "RBD domain monitor failed to release host resources: %s"
                     % ", ".join(m.sdUUID for m in errors))
+            # The successful join alone is not enough: verify that sanlock
+            # released its lockspace and the service VG is fully inactive.
+            # Only then remove the persistent shutdown marker.
+            for monitor in monitors:
+                if getattr(monitor, "strict_stop", False):
+                    rbd_utils.finish_domain_shutdown(monitor.sdUUID)
+        except Exception:
+            with self._lock:
+                self._failed_stops.update(
+                    m.sdUUID for m in monitors
+                    if getattr(m, "strict_stop", False))
+            raise
         finally:
             with self._lock:
                 self._stopping.difference_update(

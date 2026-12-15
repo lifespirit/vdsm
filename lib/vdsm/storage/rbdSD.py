@@ -142,7 +142,24 @@ class RBDStorageDomainManifest(sd.StorageDomainManifest):
     def getStorageType(self):
         return sd.RBD_DOMAIN
 
+    def acquireHostId(self, hostId, wait=True):
+        # Host IDs must not be reacquired during unresolved local shutdown.
+        rbd_utils.assert_domain_ready(self.sdUUID)
+        return super(RBDStorageDomainManifest, self).acquireHostId(
+            hostId, wait)
+
+    def acquireDomainLock(self, hostID):
+        rbd_utils.assert_domain_ready(self.sdUUID)
+        return super(RBDStorageDomainManifest, self).acquireDomainLock(
+            hostID)
+
+    def acquireVolumeLease(self, hostId, imgUUID, volUUID):
+        rbd_utils.assert_domain_ready(self.sdUUID)
+        return super(RBDStorageDomainManifest, self).acquireVolumeLease(
+            hostId, imgUUID, volUUID)
+
     def setup(self):
+        rbd_utils.assert_domain_ready(self.sdUUID)
         self.lock_device = rbd_utils.map_lock_image(
             self.pool, self.lock_image, self._ceph_user,
             sd_uuid=self.sdUUID)
@@ -322,6 +339,7 @@ class RBDStorageDomain(sd.StorageDomain):
                lock_size_mib=DEFAULT_LOCK_SIZE_MIB, monitors=None,
                ceph_user=None, secret_uuid=None, ceph_key=None):
         cls._validate_create_params(domainName, domClass, version, block_size)
+        rbd_utils.assert_domain_ready(sdUUID)
 
         if pool is None:
             pool = rbd_utils.configured_pools()[0]
@@ -615,6 +633,8 @@ def getStorageDomainsList():
 
 
 def findDomain(sdUUID):
+    # Check quarantine before discovery makes any krbd or LVM changes.
+    rbd_utils.assert_domain_ready(sdUUID)
     known = rbd_utils.known_domain_connection(sdUUID)
     candidates = ([known] if known else [
         conn for conn in rbd_utils.configured_connections()
@@ -626,6 +646,7 @@ def findDomain(sdUUID):
                 pool, lock_image, ceph_user=conn.get("cephUser"),
                 sd_uuid=conn.get("sdUUID") or None):
             continue
+        rbd_utils.assert_domain_ready(sdUUID)
         lock_device = rbd_utils.map_lock_image(
             pool, lock_image, conn.get("cephUser"),
             sd_uuid=conn.get("sdUUID") or None)

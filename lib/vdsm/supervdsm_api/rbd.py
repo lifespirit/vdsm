@@ -25,6 +25,7 @@ REGISTRY_FIELDS = {"id", "pool", "monitors", "cephUser", "sdUUID",
                    "secretUUID", "keyring"}
 log = logging.getLogger("supervdsm.rbd")
 RBD_SYSFS_DIR = "/sys/bus/rbd/devices"
+SHUTDOWN_DIR = os.path.join(KEYRING_DIR, "shutdown")
 _rbd_mapping_lock = threading.RLock()
 # Lock metadata is shared across all hosts. Exclusive-lock is not safe here.
 EXCLUSIVE_LOCK_FEATURE = 1 << 2
@@ -165,6 +166,141 @@ def _read_keyring(user, path):
         raise ValueError("Invalid CephX key encoding") from None
 
 
+
+def _shutdown_path(sd_uuid):
+    # Domain UUID is part of the filename. Never accept arbitrary paths.
+    value = str(uuid.UUID(str(sd_uuid)))
+    if str(sd_uuid) != value:
+        raise ValueError("Invalid canonical RBD storage domain UUID")
+    return os.path.join(SHUTDOWN_DIR, value + ".json")
+
+
+def _shutdown_directory(create=False):
+    """Check root-only directory ownership, modes and symlink safety."""
+    parent = os.path.dirname(SHUTDOWN_DIR)
+    if create:
+        os.makedirs(SHUTDOWN_DIR, mode=0o700, exist_ok=True)
+    for directory in (parent, SHUTDOWN_DIR):
+        try:
+            st = os.lstat(directory)
+        except FileNotFoundError:
+            if not create:
+                return False
+            raise
+        if (not stat.S_ISDIR(st.st_mode) or
+                st.st_uid != os.geteuid() or
+                stat.S_IMODE(st.st_mode) & 0o077):
+            raise PermissionError("Unsafe RBD shutdown-state directory")
+    return True
+
+
+def _read_shutdown_state(sd_uuid):
+    path = _shutdown_path(sd_uuid)
+    if not _shutdown_directory():
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or
+                st.st_uid != os.geteuid() or
+                stat.S_IMODE(st.st_mode) & 0o077):
+            raise PermissionError("Unsafe RBD shutdown-state file")
+        with os.fdopen(fd, "r") as stream:
+            fd = -1
+            content = stream.read(4097)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(content) > 4096:
+        raise RuntimeError("Oversized RBD shutdown marker")
+    try:
+        state = json.loads(content)
+    except ValueError as e:
+        raise RuntimeError("Invalid RBD shutdown marker") from e
+    expected = {"version": 1, "sdUUID": sd_uuid, "phase": "stopping"}
+    if state != expected:
+        raise RuntimeError("Unexpected RBD shutdown marker contents")
+    return state
+
+
+def _fsync_shutdown_directory():
+    fd = os.open(SHUTDOWN_DIR, os.O_RDONLY | os.O_DIRECTORY |
+                 os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _assert_domain_ready(sd_uuid):
+    if _read_shutdown_state(sd_uuid) is not None:
+        raise RuntimeError(
+            "RBD domain %s has unfinished shutdown; host recovery required"
+            % sd_uuid)
+
+
+@expose
+def rbd_shutdown_status(sd_uuid):
+    """Read-only persistent quarantine state; never clears an unsafe stop."""
+    with _rbd_mapping_lock:
+        return _read_shutdown_state(sd_uuid)
+
+
+@expose
+def rbd_assert_domain_ready(sd_uuid):
+    """Fail closed before rediscovering, mapping or activating an RBD SD."""
+    with _rbd_mapping_lock:
+        _assert_domain_ready(sd_uuid)
+
+
+@expose
+def rbd_begin_domain_shutdown(sd_uuid):
+    """Durably mark shutdown before stopping the domain monitor."""
+    path = _shutdown_path(sd_uuid)
+    with _rbd_mapping_lock:
+        _shutdown_directory(create=True)
+        _assert_domain_ready(sd_uuid)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT |
+                     os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            data = json.dumps({
+                "version": 1, "sdUUID": sd_uuid, "phase": "stopping",
+            }, sort_keys=True).encode("utf-8")
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _fsync_shutdown_directory()
+
+
+@expose
+def rbd_finish_domain_shutdown(sd_uuid):
+    """Clear the marker only after SANLock and local LVM are both released."""
+    path = _shutdown_path(sd_uuid)
+    with _rbd_mapping_lock:
+        if _read_shutdown_state(sd_uuid) is None:
+            raise RuntimeError("RBD shutdown marker is missing")
+        _assert_local_sanlock_released(sd_uuid)
+        _assert_vg_inactive(_vg_name(sd_uuid))
+        os.unlink(path)
+        _fsync_shutdown_directory()
+
+
+def _lock_image_domain(image):
+    prefix, suffix = "ovirt-sd-", "-lock"
+    if not image.startswith(prefix) or not image.endswith(suffix):
+        return None
+    candidate = image[len(prefix):-len(suffix)]
+    try:
+        return str(uuid.UUID(candidate))
+    except (ValueError, TypeError):
+        return None
+
+
+
 def _rbd_json(cmd):
     return json.loads(subprocess.check_output(cmd).decode("utf-8"))
 
@@ -277,6 +413,9 @@ def rbd_map_lock_image(pool, image, ceph_user=None, keyring=None,
     spec = "%s/%s" % (pool, image)
     cmd = _rbd_cmd(ceph_user, keyring, monitors)
     with _rbd_mapping_lock:
+        sd_uuid = _lock_image_domain(image)
+        if sd_uuid:
+            _assert_domain_ready(sd_uuid)
         _verify_lock_features(cmd, spec)
         fsid = _ceph_fsid(ceph_user, keyring, monitors)
         existing = _find_mapped_lock(pool, image, fsid, cmd)
@@ -371,7 +510,12 @@ def rbd_unmap_lock_image(path, pool, image, ceph_user=None, keyring=None,
 
 @expose
 def rbd_activate_vg(vg_name):
-    _run(["vgchange", "-ay", vg_name])
+    if not vg_name.startswith("rbdlock-"):
+        raise ValueError("Not an RBD storage domain VG")
+    sd_uuid = vg_name[len("rbdlock-"):]
+    with _rbd_mapping_lock:
+        _assert_domain_ready(sd_uuid)
+        _run(["vgchange", "-ay", vg_name])
 
 
 @expose
@@ -400,6 +544,7 @@ def rbd_create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
     vg_name = _vg_name(sd_uuid)
     spec = "%s/%s" % (pool, lock_image)
     rbd_cmd = _rbd_cmd(ceph_user, keyring, monitors)
+    rbd_assert_domain_ready(sd_uuid)
 
     # The lock image is expected to be shared across SANLock hosts.
     # Refuse the creation if its name already exists; do not overwrite.
