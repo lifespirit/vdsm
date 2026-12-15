@@ -1,0 +1,55 @@
+#!/usr/bin/python3
+# SPDX-FileCopyrightText: oVirt Developers
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+"""Offline administrative recovery for native RBD shutdown quarantine.
+
+Never run while VDSM is serving VM or storage workloads. This command only
+clears a LOCAL shutdown marker. It does not fence any host.
+"""
+
+import argparse
+import json
+import os
+import sys
+
+from vdsm.supervdsm_api import rbd
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Inspect or recover a quarantined native RBD domain")
+    parser.add_argument("sd_uuid", help="Canonical RBD storage domain UUID")
+    command = parser.add_mutually_exclusive_group(required=True)
+    command.add_argument(
+        "--status", action="store_true", help="Read-only recovery checks")
+    command.add_argument(
+        "--recover", action="store_true",
+        help="Clear marker after offline and SANLock/LVM validation")
+    parser.add_argument(
+        "--fencing-confirmed", action="store_true",
+        help="Confirm external fencing/host isolation and no remaining "
+             "remote or non-VDSM consumers (does not perform fencing)")
+    args = parser.parse_args(argv)
+    if os.geteuid() != 0:
+        parser.error("Must run as root")
+    try:
+        if args.status:
+            print(json.dumps(
+                rbd.rbd_offline_recovery_status(args.sd_uuid),
+                sort_keys=True, indent=2))
+            return 0
+        if not args.fencing_confirmed:
+            parser.error("--recover requires --fencing-confirmed")
+        rbd.rbd_recover_shutdown_offline(
+            args.sd_uuid, fencing_confirmed=True)
+        print("Local RBD shutdown marker cleared: %s" % args.sd_uuid)
+        return 0
+    except Exception as e:
+        print("RBD recovery refused (%s): %s" %
+              (type(e).__name__, e), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -596,7 +596,103 @@ def rbd_vg_uuid(vg_name):
     return out.decode("utf-8").strip()
 
 
- def _lock_image_name(sd_uuid):
+
+def _assert_vdsm_offline():
+    """Fail closed: vdsmd must be masked, stopped, and have no main PID."""
+    enabled = subprocess.run(
+        ["systemctl", "is-enabled", "vdsmd.service"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=False)
+    if enabled.stdout.decode("utf-8").strip() not in (
+            "masked", "masked-runtime"):
+        raise RuntimeError("Mask vdsmd.service before offline RBD recovery")
+
+    output = subprocess.check_output([
+        "systemctl", "show", "vdsmd.service", "--property=ActiveState",
+        "--property=MainPID",
+    ]).decode("utf-8")
+    properties = dict(
+        line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if (properties.get("ActiveState") != "inactive" or
+            properties.get("MainPID") != "0"):
+        raise RuntimeError("vdsmd.service must be fully stopped")
+
+
+def _assert_no_active_libvirt_domains():
+    """A conservative host-wide check, including non-RBD active VMs."""
+    import libvirt
+
+    conn = libvirt.openReadOnly("qemu:///system")
+    if conn is None:
+        raise RuntimeError("Cannot verify active libvirt domains")
+    try:
+        if conn.listAllDomains(libvirt.VIR_CONNECT_LIST_DOMAINS_ACTIVE):
+            raise RuntimeError(
+                "All local libvirt VMs must be stopped before recovery")
+    finally:
+        conn.close()
+
+
+def rbd_offline_recovery_status(sd_uuid):
+    """Read-only diagnostic report; unavailable checks stay visible."""
+    with _rbd_mapping_lock:
+        marker = _read_shutdown_state(sd_uuid)
+        result = {
+            "sdUUID": sd_uuid, "marker": marker,
+            "vdsmOffline": False, "libvirtIdle": False,
+            "sanlockReleased": False, "vgInactive": False,
+            "errors": [],
+        }
+        checks = (
+            ("vdsmOffline", _assert_vdsm_offline, ()),
+            ("libvirtIdle", _assert_no_active_libvirt_domains, ()),
+            ("sanlockReleased", _assert_local_sanlock_released,
+             (sd_uuid,)),
+            ("vgInactive", _assert_vg_inactive, (_vg_name(sd_uuid),)),
+        )
+        for field, check, args in checks:
+            try:
+                check(*args)
+            except Exception as e:
+                # Do not expose credentials or raw subprocess argv.
+                result["errors"].append("%s: %s" % (
+                    field, type(e).__name__))
+            else:
+                result[field] = True
+        result["safeForLocalClear"] = (
+            marker is not None and
+            all(result[field] for field in (
+                "vdsmOffline", "libvirtIdle",
+                "sanlockReleased", "vgInactive")))
+        return result
+
+
+def _assert_root_recovery():
+    if os.geteuid() != 0:
+        raise PermissionError("Offline RBD recovery requires root")
+
+
+def rbd_recover_shutdown_offline(sd_uuid, fencing_confirmed=False):
+    """Explicit, root-only recovery; not exposed as a supervdsm RPC.
+
+    Operator must separately verify cluster-wide fencing and absence of
+    non-VDSM consumers. This routine enforces local safety conditions.
+    """
+    _assert_root_recovery()
+    if fencing_confirmed is not True:
+        raise RuntimeError(
+            "Explicit cluster-wide fencing confirmation required")
+    with _rbd_mapping_lock:
+        if _read_shutdown_state(sd_uuid) is None:
+            raise RuntimeError("No pending RBD shutdown to recover")
+        _assert_vdsm_offline()
+        _assert_no_active_libvirt_domains()
+        _assert_local_sanlock_released(sd_uuid)
+        _assert_vg_inactive(_vg_name(sd_uuid))
+        # Close the marker only after revalidating all local conditions.
+        os.unlink(_shutdown_path(sd_uuid))
+        _fsync_shutdown_directory()
+
+def _lock_image_name(sd_uuid):
     return "ovirt-sd-%s-lock" % sd_uuid
 
 
