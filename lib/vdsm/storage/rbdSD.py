@@ -379,9 +379,10 @@ class RBDStorageDomain(sd.StorageDomain):
             domain.initSPMlease()
             return domain
         except Exception:
-            log.error("Rolling back failed RBD domain %s", sdUUID,
-                      exc_info=True)
-            rbd_utils.remove_domain_layout(pool, sdUUID, ceph_user=ceph_user)
+            log.error(
+                "RBD domain %s initialization failed; leaving lock image "
+                "and LVM layout for fenced recovery", sdUUID,
+                exc_info=True)
             raise
 
     @classmethod
