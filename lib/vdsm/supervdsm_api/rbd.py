@@ -6,6 +6,7 @@
 import base64
 import binascii
 import json
+import logging
 import os
 import re
 import stat
@@ -21,6 +22,10 @@ KEYRING_DIR = "/var/lib/vdsm/rbd"
 CONNECTIONS_PATH = os.path.join(KEYRING_DIR, "connections.json")
 REGISTRY_FIELDS = {"id", "pool", "monitors", "cephUser", "sdUUID",
                    "secretUUID", "keyring"}
+log = logging.getLogger("supervdsm.rbd")
+RBD_SYSFS_DIR = "/sys/bus/rbd/devices"
+# Lock metadata is shared across all hosts. Exclusive-lock is not safe here.
+EXCLUSIVE_LOCK_FEATURE = 1 << 2
 
 
 def _validate_registry(entries):
@@ -158,20 +163,86 @@ def _read_keyring(user, path):
         raise ValueError("Invalid CephX key encoding") from None
 
 
+def _rbd_json(cmd):
+    return json.loads(subprocess.check_output(cmd).decode("utf-8"))
+
+
+def _ceph_fsid(ceph_user, keyring, monitors):
+    cmd = ["ceph"]
+    user = _normalize_ceph_user(ceph_user)
+    if user:
+        cmd.extend(["--id", user])
+    if keyring:
+        cmd.extend(["--keyring", str(keyring)])
+    if monitors:
+        cmd.extend(["--mon-host", str(monitors)])
+    result = subprocess.check_output(cmd + ["fsid"]).decode("ascii").strip()
+    return str(uuid.UUID(result))
+
+
+def _verify_lock_features(cmd, spec):
+    info = _rbd_json(cmd + ["info", spec, "--format", "json"])
+    features = info.get("features")
+    # Require the known layering-only layout. Reject unknown features instead
+    # of accidentally allowing an exclusive writer or journaled image.
+    if features != 1:
+        raise RuntimeError(
+            "Unsafe RBD lock image features for %s: %r" % (spec, features))
+
+
+def _sysfs_value(device_id, attribute):
+    # The device ID is constrained to digits to avoid pathname traversal.
+    if not str(device_id).isdigit():
+        raise RuntimeError("Unexpected krbd device ID")
+    path = os.path.join(RBD_SYSFS_DIR, str(device_id), attribute)
+    with open(path) as stream:
+        return stream.read().strip()
+
+
+def _verify_mapped_lock(pool, image, path, expected_fsid, cmd):
+    mappings = _rbd_json(cmd + ["device", "list", "--format", "json"])
+    if not isinstance(mappings, list):
+        raise RuntimeError("Invalid krbd mapping listing")
+    matches = [
+        m for m in mappings
+        if m.get("pool") == pool and m.get("name") == image
+    ]
+    if len(matches) != 1:
+        raise RuntimeError("Expected exactly one krbd lock mapping")
+    mapping = matches[0]
+    mapped_path = mapping.get("device")
+    if not mapped_path or not os.path.exists(mapped_path):
+        raise RuntimeError("Krbd mapping is not available")
+    a = os.stat(path)
+    b = os.stat(mapped_path)
+    if (not stat.S_ISBLK(a.st_mode) or not stat.S_ISBLK(b.st_mode) or
+            a.st_rdev != b.st_rdev):
+        raise RuntimeError("RBD lock mapping has unexpected block device")
+    device_id = mapping.get("id")
+    if _sysfs_value(device_id, "pool") != pool:
+        raise RuntimeError("Krbd pool mismatch")
+    if _sysfs_value(device_id, "name") != image:
+        raise RuntimeError("Krbd image name mismatch")
+    actual_fsid = _sysfs_value(device_id, "cluster_fsid")
+    if str(uuid.UUID(actual_fsid)) != expected_fsid:
+        raise RuntimeError("Krbd cluster FSID mismatch")
+
+
 @expose
 def rbd_map_lock_image(pool, image, ceph_user=None, keyring=None,
                        monitors=None):
-    """Map the shared lock image and return the stable krbd path."""
+    """Verify Ceph identity, then map only the correct shared lock image."""
     spec = "%s/%s" % (pool, image)
-    path = "/dev/rbd/%s/%s" % (pool, image)
+    path = _rbd_path(pool, image)
+    cmd = _rbd_cmd(ceph_user, keyring, monitors)
+    _verify_lock_features(cmd, spec)
+    fsid = _ceph_fsid(ceph_user, keyring, monitors)
 
     if not os.path.exists(path):
-        _run(_rbd_cmd(ceph_user, keyring, monitors) +
-             ["device", "map", spec])
-
-    if not os.path.exists(path):
-        raise RuntimeError("RBD lock image mapped but path missing: %s" % path)
-
+        _run(cmd + ["device", "map", spec])
+    # Never trust a pre-existing /dev/rbd/pool/image symlink: two unrelated
+    # Ceph clusters may use identical pool/image names.
+    _verify_mapped_lock(pool, image, path, fsid, cmd)
     return path
 
 
@@ -208,6 +279,8 @@ def rbd_create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
     path = _rbd_path(pool, lock_image)
     rbd_cmd = _rbd_cmd(ceph_user, keyring, monitors)
 
+    # The lock image is expected to be shared across SANLock hosts.
+    # Refuse the creation if its name already exists; do not overwrite.
     _run(rbd_cmd + [
         "create", spec,
         "--size", str(int(lock_size_mib)),
@@ -216,12 +289,8 @@ def rbd_create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
     ])
 
     try:
-        if not os.path.exists(path):
-            _run(rbd_cmd + ["device", "map", spec])
-        if not os.path.exists(path):
-            raise RuntimeError(
-                "RBD lock image mapped but path missing: %s" % path)
-
+        path = rbd_map_lock_image(
+            pool, lock_image, ceph_user, keyring, monitors)
         _run(["pvcreate", "-ff", "-y", path])
         _run(["vgcreate", vg_name, path])
 
@@ -236,18 +305,21 @@ def rbd_create_domain_layout(pool, sd_uuid, lock_size_mib, lv_sizes,
         _run(["vgchange", "-ay", vg_name])
         return path
     except Exception:
-        _best_effort_remove_domain_layout(
-            pool, sd_uuid, ceph_user=ceph_user, keyring=keyring,
-            monitors=monitors)
+        # A failed create may have left metadata visible to another host.
+        # Do not destroy it without verified cluster-wide fencing.
+        log.exception(
+            "RBD domain initialization failed; retaining layout %s/%s "
+            "for explicit recovery", pool, lock_image)
         raise
 
 
 @expose
 def rbd_remove_domain_layout(pool, sd_uuid, ceph_user=None, keyring=None,
                              monitors=None):
-    _best_effort_remove_domain_layout(
-        pool, sd_uuid, ceph_user=ceph_user, keyring=keyring,
-        monitors=monitors)
+    # A local node cannot prove that no remote SANLock host is using this
+    # VG. Automatic deletion is unsafe until full fencing is integrated.
+    raise RuntimeError(
+        "RBD domain deletion requires verified cluster-wide fencing")
 
 
 @expose
@@ -257,23 +329,7 @@ def rbd_vg_uuid(vg_name):
     return out.decode("utf-8").strip()
 
 
-def _best_effort_remove_domain_layout(pool, sd_uuid, ceph_user=None,
-                                      keyring=None, monitors=None):
-    lock_image = _lock_image_name(sd_uuid)
-    vg_name = _vg_name(sd_uuid)
-    path = _rbd_path(pool, lock_image)
-
-    _try(["vgchange", "-an", vg_name])
-    _try(["vgremove", "-ff", "-y", vg_name])
-    if os.path.exists(path):
-        _try(["pvremove", "-ff", "-y", path])
-        _try(_rbd_cmd(ceph_user, keyring, monitors) +
-             ["device", "unmap", path])
-    _try(_rbd_cmd(ceph_user, keyring, monitors) + [
-        "rm", "%s/%s" % (pool, lock_image), "--no-progress"])
-
-
-def _lock_image_name(sd_uuid):
+ def _lock_image_name(sd_uuid):
     return "ovirt-sd-%s-lock" % sd_uuid
 
 
